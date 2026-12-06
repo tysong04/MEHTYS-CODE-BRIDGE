@@ -11,6 +11,17 @@ class UserProfile(BaseModel):
     email: str
     created_at: str
     last_login_at: Optional[str] = None
+    auth_provider: str = "local"
+    avatar_url: Optional[str] = None
+
+
+class GoogleOAuthStatusResponse(BaseModel):
+    configured: bool
+    provider: str = "google"
+    login_url: str = "/api/auth/google/login"
+    redirect_uri: str
+    required_env_vars: list[str]
+    message: str
 
 
 class RegisterRequest(BaseModel):

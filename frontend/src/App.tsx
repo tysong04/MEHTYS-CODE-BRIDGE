@@ -10,8 +10,9 @@ import { ExecutionConsole } from './components/ExecutionConsole';
 import { ExplanationCard } from './components/ExplanationCard';
 import { ErrorBanner } from './components/ErrorBanner';
 import { ProviderSettingsModal } from './components/ProviderSettingsModal';
-import { AuthModal } from './components/AuthModal';
-import { AuthProvider } from './context/AuthContext';
+import { AuthPage } from './components/AuthPage';
+import { AuthProvider, useAuth } from './context/AuthContext';
+import { AppView } from './types/auth';
 import {
   Language,
   HealthResponse,
@@ -25,7 +26,18 @@ import { checkHealth, getProviderStatus, translateCode, TranslationApiError } fr
 import { computeClientAnalysis } from './services/analyzer';
 import './App.css';
 
+const getViewFromPath = (pathname: string): AppView => {
+  const clean = pathname.replace(/\/+$/, '') || '/';
+  if (clean === '/login') return 'login';
+  if (clean === '/register') return 'register';
+  if (clean === '/account') return 'account';
+  return 'workspace';
+};
+
 const MainWorkspace: React.FC = () => {
+  const { isAuthenticated, oauthError } = useAuth();
+  const [currentView, setCurrentView] = useState<AppView>(() => getViewFromPath(window.location.pathname));
+
   const [sourceLang, setSourceLang] = useState<Language>('python');
   const [targetLang, setTargetLang] = useState<Language>('javascript');
   const [code, setCode] = useState<string>('');
@@ -54,7 +66,29 @@ const MainWorkspace: React.FC = () => {
     consent_granted: false,
   });
   const [isSettingsOpen, setIsSettingsOpen] = useState<boolean>(false);
-  const [isAuthOpen, setIsAuthOpen] = useState<boolean>(false);
+
+  const navigateTo = useCallback((view: AppView) => {
+    setCurrentView(view);
+    const targetPath = view === 'workspace' ? '/' : `/${view}`;
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState({}, '', targetPath);
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  }, []);
+
+  useEffect(() => {
+    const handlePopState = () => {
+      setCurrentView(getViewFromPath(window.location.pathname));
+    };
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, []);
+
+  useEffect(() => {
+    if (oauthError && !isAuthenticated && currentView === 'workspace') {
+      navigateTo('login');
+    }
+  }, [oauthError, isAuthenticated, currentView, navigateTo]);
 
   const isTranslatingRef = React.useRef(false);
 
@@ -297,10 +331,15 @@ const MainWorkspace: React.FC = () => {
         onRefreshStatus={refreshStatus}
         currentProviderConfig={providerConfig}
         onOpenSettings={() => setIsSettingsOpen(true)}
-        onOpenAuth={() => setIsAuthOpen(true)}
+        currentView={currentView}
+        onNavigate={navigateTo}
       />
 
-      {/* Main Workspace Toolbar */}
+      {currentView !== 'workspace' ? (
+        <AuthPage mode={currentView} onNavigate={navigateTo} />
+      ) : (
+        <>
+          {/* Main Workspace Toolbar */}
       <section className="workspace-toolbar" aria-label="Translation Controls">
         <div className="toolbar-left">
           <LanguageSelector
@@ -491,6 +530,8 @@ const MainWorkspace: React.FC = () => {
 
       {/* Explanation, Idioms, Assumptions & Warnings */}
       <ExplanationCard explanation={explanation} warnings={warnings} />
+        </>
+      )}
 
       {/* Footer Strip */}
       <footer className="workspace-footer">
@@ -530,11 +571,6 @@ const MainWorkspace: React.FC = () => {
         }}
       />
 
-      {/* User Login and Registration Modal */}
-      <AuthModal
-        isOpen={isAuthOpen}
-        onClose={() => setIsAuthOpen(false)}
-      />
     </div>
   );
 };

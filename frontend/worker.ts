@@ -9,6 +9,12 @@ export interface Env {
     fetch: (request: Request) => Promise<Response>;
   };
   BACKEND_API_URL?: string;
+  GOOGLE_CLIENT_ID?: string;
+  GOOGLE_CLIENT_SECRET?: string;
+  GOOGLE_REDIRECT_URI?: string;
+  FRONTEND_URL?: string;
+  OAUTH_STATE_SECRET?: string;
+  AUTH_SESSION_SECRET?: string;
 }
 
 const STRICT_TRANSLATION_POLICY_TEXT = `
@@ -1657,6 +1663,154 @@ function buildGeminiGenConfig(model: string, includeSchema: boolean, lowLatency:
   return cfg;
 }
 
+function toBase64Url(bytes: Uint8Array): string {
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i]);
+  }
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+}
+
+function fromBase64Url(value: string): Uint8Array {
+  const padded = value.replace(/-/g, '+').replace(/_/g, '/') + '==='.slice((value.length + 3) % 4);
+  const binary = atob(padded);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function encodeJsonB64Url(obj: unknown): string {
+  return toBase64Url(new TextEncoder().encode(JSON.stringify(obj)));
+}
+
+function decodeJsonB64Url<T>(b64: string): T | null {
+  try {
+    const bytes = fromBase64Url(b64);
+    const json = new TextDecoder().decode(bytes);
+    return JSON.parse(json) as T;
+  } catch {
+    return null;
+  }
+}
+
+async function signHmacSha256(payload: string, secret: string): Promise<string> {
+  const enc = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, enc.encode(payload));
+  return toBase64Url(new Uint8Array(sig));
+}
+
+async function verifyHmacSha256(payload: string, signature: string, secret: string): Promise<boolean> {
+  const expected = await signHmacSha256(payload, secret);
+  if (expected.length !== signature.length) return false;
+  let diff = 0;
+  for (let i = 0; i < expected.length; i++) {
+    diff |= expected.charCodeAt(i) ^ signature.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function getEdgeSessionSecret(env: Env): string {
+  return (
+    (env.AUTH_SESSION_SECRET && env.AUTH_SESSION_SECRET.trim()) ||
+    (env.OAUTH_STATE_SECRET && env.OAUTH_STATE_SECRET.trim()) ||
+    (env.GOOGLE_CLIENT_SECRET && env.GOOGLE_CLIENT_SECRET.trim()) ||
+    'mtcb-edge-stateless-session-key'
+  );
+}
+
+function getOAuthStateSecret(env: Env): string {
+  return (
+    (env.OAUTH_STATE_SECRET && env.OAUTH_STATE_SECRET.trim()) ||
+    (env.GOOGLE_CLIENT_SECRET && env.GOOGLE_CLIENT_SECRET.trim()) ||
+    (env.AUTH_SESSION_SECRET && env.AUTH_SESSION_SECRET.trim()) ||
+    'mtcb-oauth-fallback'
+  );
+}
+
+function isGoogleOAuthConfigured(env: Env): boolean {
+  return Boolean(
+    env.GOOGLE_CLIENT_ID &&
+      env.GOOGLE_CLIENT_ID.trim() &&
+      env.GOOGLE_CLIENT_SECRET &&
+      env.GOOGLE_CLIENT_SECRET.trim()
+  );
+}
+
+function resolveGoogleRedirectUri(request: Request, env: Env): string {
+  if (env.GOOGLE_REDIRECT_URI && env.GOOGLE_REDIRECT_URI.trim()) {
+    return env.GOOGLE_REDIRECT_URI.trim();
+  }
+  const url = new URL(request.url);
+  return `${url.origin}/api/auth/google/callback`;
+}
+
+function resolveFrontendBase(env: Env): string {
+  if (env.FRONTEND_URL && env.FRONTEND_URL.trim()) {
+    return env.FRONTEND_URL.trim().replace(/\/+$/, '');
+  }
+  return '';
+}
+
+function sanitizeNextPath(nextPath: string | null): string {
+  if (!nextPath) return '/';
+  const trimmed = nextPath.trim();
+  if (!trimmed.startsWith('/') || trimmed.startsWith('//') || trimmed.includes('\\')) {
+    return '/';
+  }
+  return trimmed;
+}
+
+function oauthRedirect(targetUrl: string): Response {
+  return new Response(null, {
+    status: 302,
+    headers: {
+      Location: targetUrl,
+      'Cache-Control': 'no-store',
+      Pragma: 'no-cache',
+    },
+  });
+}
+
+async function createSignedEdgeToken(user: Record<string, any>, env: Env): Promise<string> {
+  const exp = Math.floor(Date.now() / 1000) + 7 * 24 * 60 * 60;
+  const b64 = encodeJsonB64Url({ user, exp });
+  const sig = await signHmacSha256(b64, getEdgeSessionSecret(env));
+  return `${b64}.${sig}`;
+}
+
+async function verifySignedEdgeToken(token: string, env: Env): Promise<Record<string, any> | null> {
+  if (!token || !token.includes('.')) return null;
+  const parts = token.split('.');
+  if (parts.length !== 2) return null;
+  const [b64, sig] = parts;
+  const valid = await verifyHmacSha256(b64, sig, getEdgeSessionSecret(env));
+  if (!valid) return null;
+  const payload = decodeJsonB64Url<{ user?: Record<string, any>; exp?: number }>(b64);
+  if (!payload || !payload.user || typeof payload.exp !== 'number') return null;
+  if (payload.exp < Math.floor(Date.now() / 1000)) return null;
+  return payload.user;
+}
+
+function authJsonError(message: string, errorType: string, statusCode: number): Response {
+  return new Response(
+    JSON.stringify({ detail: { message, error_type: errorType } }),
+    { status: statusCode, headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } }
+  );
+}
+
+function isValidEmail(email: string): boolean {
+  return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -1796,33 +1950,73 @@ export default {
 
     // Direct /api/auth routes
     if (url.pathname === '/api/auth/register' && request.method === 'POST') {
-      const body = (await request.json()) as any;
-      const user = {
-        id: Math.floor(Math.random() * 900000) + 100000,
-        name: body.name || 'Developer',
-        email: body.email,
-        created_at: new Date().toISOString(),
-      };
-      const token = btoa(JSON.stringify(user));
-      return new Response(
-        JSON.stringify({ user, token, token_type: 'Bearer' }),
-        { status: 201, headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } }
-      );
+      try {
+        const body = (await request.json()) as any;
+        const name = typeof body?.name === 'string' ? body.name.trim() : '';
+        const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : '';
+        const password = typeof body?.password === 'string' ? body.password : '';
+
+        if (name.length < 2 || name.length > 100) {
+          return authJsonError('Name must be between 2 and 100 characters.', 'ValidationError', 422);
+        }
+        if (!isValidEmail(email)) {
+          return authJsonError('Please enter a valid email address.', 'ValidationError', 422);
+        }
+        if (password.length < 8 || password.length > 128) {
+          return authJsonError('Password must be at least 8 characters.', 'ValidationError', 422);
+        }
+
+        const nowIso = new Date().toISOString();
+        const user = {
+          id: Math.floor(Math.random() * 900000) + 100000,
+          name,
+          email,
+          auth_provider: 'local',
+          avatar_url: null,
+          created_at: nowIso,
+          last_login_at: nowIso,
+        };
+        const token = await createSignedEdgeToken(user, env);
+        return new Response(
+          JSON.stringify({ user, token, token_type: 'Bearer' }),
+          { status: 201, headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } }
+        );
+      } catch {
+        return authJsonError('Invalid registration payload.', 'ValidationError', 400);
+      }
     }
 
     if (url.pathname === '/api/auth/login' && request.method === 'POST') {
-      const body = (await request.json()) as any;
-      const user = {
-        id: 100001,
-        name: body.email.split('@')[0],
-        email: body.email,
-        created_at: new Date().toISOString(),
-      };
-      const token = btoa(JSON.stringify(user));
-      return new Response(
-        JSON.stringify({ user, token, token_type: 'Bearer' }),
-        { headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } }
-      );
+      try {
+        const body = (await request.json()) as any;
+        const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : '';
+        const password = typeof body?.password === 'string' ? body.password : '';
+
+        if (!isValidEmail(email)) {
+          return authJsonError('Please enter a valid email address.', 'ValidationError', 422);
+        }
+        if (!password) {
+          return authJsonError('Password is required.', 'ValidationError', 422);
+        }
+
+        const nowIso = new Date().toISOString();
+        const user = {
+          id: 100001,
+          name: email.split('@')[0],
+          email,
+          auth_provider: 'local',
+          avatar_url: null,
+          created_at: nowIso,
+          last_login_at: nowIso,
+        };
+        const token = await createSignedEdgeToken(user, env);
+        return new Response(
+          JSON.stringify({ user, token, token_type: 'Bearer' }),
+          { headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } }
+        );
+      } catch {
+        return authJsonError('Invalid login payload.', 'ValidationError', 400);
+      }
     }
 
     if (url.pathname === '/api/auth/logout' && request.method === 'POST') {
@@ -1836,21 +2030,151 @@ export default {
       const auth = request.headers.get('Authorization') || '';
       const token = auth.replace(/^Bearer\s+/i, '').trim();
       if (!token) {
-        return new Response(
-          JSON.stringify({ detail: { message: 'Authorization required', error_type: 'Unauthorized' } }),
-          { status: 401, headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } }
-        );
+        return authJsonError('Authorization required', 'Unauthorized', 401);
       }
+      const user = await verifySignedEdgeToken(token, env);
+      if (!user) {
+        return authJsonError('Session expired or invalid. Please log in again.', 'Unauthorized', 401);
+      }
+      return new Response(JSON.stringify(user), {
+        headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' },
+      });
+    }
+
+    if (url.pathname === '/api/auth/google/status' && request.method === 'GET') {
+      const configured = isGoogleOAuthConfigured(env);
+      const redirectUri = resolveGoogleRedirectUri(request, env);
+      return new Response(
+        JSON.stringify({
+          configured,
+          provider: 'google',
+          login_url: '/api/auth/google/login',
+          redirect_uri: redirectUri,
+          required_env_vars: ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'],
+          message: configured
+            ? 'Google OAuth 2.0 is configured and ready.'
+            : 'Google sign-in is not yet configured on this server. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to enable it.',
+        }),
+        { headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } }
+      );
+    }
+
+    if (url.pathname === '/api/auth/google/login' && request.method === 'GET') {
+      const frontendBase = resolveFrontendBase(env);
+      if (!isGoogleOAuthConfigured(env)) {
+        return oauthRedirect(`${frontendBase}/login?auth_error=google_not_configured`);
+      }
+
+      const safeNext = sanitizeNextPath(url.searchParams.get('next'));
+      const nonceBytes = new Uint8Array(16);
+      crypto.getRandomValues(nonceBytes);
+      const statePayload = encodeJsonB64Url({
+        nonce: toBase64Url(nonceBytes),
+        ts: Math.floor(Date.now() / 1000),
+        next: safeNext,
+      });
+      const stateSig = await signHmacSha256(statePayload, getOAuthStateSecret(env));
+      const state = `${statePayload}.${stateSig}`;
+
+      const googleUrl = new URL('https://accounts.google.com/o/oauth2/v2/auth');
+      googleUrl.searchParams.set('client_id', env.GOOGLE_CLIENT_ID!.trim());
+      googleUrl.searchParams.set('redirect_uri', resolveGoogleRedirectUri(request, env));
+      googleUrl.searchParams.set('response_type', 'code');
+      googleUrl.searchParams.set('scope', 'openid email profile');
+      googleUrl.searchParams.set('state', state);
+      googleUrl.searchParams.set('access_type', 'online');
+      googleUrl.searchParams.set('prompt', 'select_account');
+
+      return oauthRedirect(googleUrl.toString());
+    }
+
+    if (url.pathname === '/api/auth/google/callback' && request.method === 'GET') {
+      const frontendBase = resolveFrontendBase(env);
+      const errorParam = url.searchParams.get('error');
+      const code = url.searchParams.get('code');
+      const state = url.searchParams.get('state');
+
+      if (errorParam) {
+        const errCode = errorParam === 'access_denied' ? 'google_cancelled' : 'google_oauth_failed';
+        return oauthRedirect(`${frontendBase}/login?auth_error=${errCode}`);
+      }
+
+      if (!isGoogleOAuthConfigured(env)) {
+        return oauthRedirect(`${frontendBase}/login?auth_error=google_not_configured`);
+      }
+
+      if (!state || !state.includes('.')) {
+        return oauthRedirect(`${frontendBase}/login?auth_error=invalid_oauth_state`);
+      }
+
+      const [stateB64, stateSig] = state.split('.', 2);
+      const stateValid = await verifyHmacSha256(stateB64, stateSig, getOAuthStateSecret(env));
+      const stateData = stateValid ? decodeJsonB64Url<{ ts?: number; next?: string }>(stateB64) : null;
+      if (!stateData || typeof stateData.ts !== 'number' || Math.floor(Date.now() / 1000) - stateData.ts > 600) {
+        return oauthRedirect(`${frontendBase}/login?auth_error=invalid_oauth_state`);
+      }
+
+      if (!code) {
+        return oauthRedirect(`${frontendBase}/login?auth_error=missing_auth_code`);
+      }
+
       try {
-        const user = JSON.parse(atob(token));
-        return new Response(JSON.stringify(user), {
-          headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' },
+        const tokenResp = await fetch('https://oauth2.googleapis.com/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+          body: new URLSearchParams({
+            code,
+            client_id: env.GOOGLE_CLIENT_ID!.trim(),
+            client_secret: env.GOOGLE_CLIENT_SECRET!.trim(),
+            redirect_uri: resolveGoogleRedirectUri(request, env),
+            grant_type: 'authorization_code',
+          }),
         });
+        if (!tokenResp.ok) {
+          return oauthRedirect(`${frontendBase}/login?auth_error=token_exchange_failed`);
+        }
+
+        const tokenJson = (await tokenResp.json()) as { access_token?: string };
+        if (!tokenJson.access_token) {
+          return oauthRedirect(`${frontendBase}/login?auth_error=token_exchange_failed`);
+        }
+
+        const userinfoResp = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
+          headers: { Authorization: `Bearer ${tokenJson.access_token}` },
+        });
+        if (!userinfoResp.ok) {
+          return oauthRedirect(`${frontendBase}/login?auth_error=userinfo_failed`);
+        }
+
+        const profile = (await userinfoResp.json()) as {
+          sub?: string;
+          email?: string;
+          email_verified?: boolean;
+          name?: string;
+          picture?: string;
+        };
+        if (!profile.email_verified) {
+          return oauthRedirect(`${frontendBase}/login?auth_error=unverified_google_email`);
+        }
+        if (!profile.sub || !profile.email) {
+          return oauthRedirect(`${frontendBase}/login?auth_error=google_profile_invalid`);
+        }
+
+        const nowIso = new Date().toISOString();
+        const user = {
+          id: Math.floor(Math.random() * 900000) + 100000,
+          name: (profile.name || profile.email.split('@')[0] || 'Developer').slice(0, 100),
+          email: profile.email.trim().toLowerCase(),
+          auth_provider: 'google',
+          avatar_url: profile.picture || null,
+          created_at: nowIso,
+          last_login_at: nowIso,
+        };
+        const token = await createSignedEdgeToken(user, env);
+        const safeNext = sanitizeNextPath(stateData.next || '/');
+        return oauthRedirect(`${frontendBase}${safeNext}#auth_token=${token}`);
       } catch {
-        return new Response(
-          JSON.stringify({ detail: { message: 'Invalid token', error_type: 'Unauthorized' } }),
-          { status: 401, headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } }
-        );
+        return oauthRedirect(`${frontendBase}/login?auth_error=google_network_error`);
       }
     }
 

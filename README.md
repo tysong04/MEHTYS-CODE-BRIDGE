@@ -223,3 +223,33 @@ npm run build
 - **Prominent Purge Control**: Users can instantly clear their API key with one click in the Provider Settings dialog.
 - **Explicit Cloud Consent**: Cloud requests to Google Gemini are prevented until the user explicitly checks the data transmission disclosure.
 - **Safe Logging**: The FastAPI backend redacts API keys and suppresses full code bodies from application logs.
+
+---
+
+## Authentication & Google OAuth 2.0 Setup
+
+MTCB supports **optional authentication**: visitors can always translate and execute code as **Guests** without signing in, or create/link an account via **Email & Password** or **Google OAuth 2.0**.
+
+### Environment Variables
+
+Configure the following environment variables on the backend (`backend/.env`) or Cloudflare Worker secrets:
+
+| Variable | Required | Purpose |
+| :--- | :--- | :--- |
+| `GOOGLE_CLIENT_ID` | For Google Sign-In | Google Cloud OAuth 2.0 Client ID |
+| `GOOGLE_CLIENT_SECRET` | For Google Sign-In | Google Cloud OAuth 2.0 Client Secret (kept server-side only) |
+| `GOOGLE_REDIRECT_URI` | Optional | Explicit callback URL (auto-detected from request origin if omitted) |
+| `FRONTEND_URL` | Optional | Frontend base URL for OAuth redirects if hosted on a separate origin |
+| `OAUTH_STATE_SECRET` | Recommended | HMAC-SHA256 secret signing CSRF `state` parameters |
+| `AUTH_SESSION_SECRET` | Worker only | HMAC-SHA256 signing secret for stateless Worker tokens |
+
+### Google Cloud Console Configuration
+
+1. Create an **OAuth 2.0 Client ID** (Web application) in Google Cloud Console.
+2. Add **Authorized JavaScript origins**:
+   - `http://localhost:5173` (local Vite frontend)
+   - `https://mehtys-code-bridge.techeo.workers.dev` (production Cloudflare Worker)
+3. Add **Authorized redirect URIs**:
+   - `http://localhost:5173/api/auth/google/callback`
+   - `https://mehtys-code-bridge.techeo.workers.dev/api/auth/google/callback`
+4. If `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` are not configured, `/api/auth/google/status` reports `configured: false` and the UI displays an honest setup notice while keeping Email/Password login and Guest access operational.

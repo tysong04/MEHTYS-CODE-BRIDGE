@@ -1,6 +1,9 @@
 import logging
 from typing import Optional
-from fastapi import APIRouter, Depends, HTTPException, Header, status
+from urllib.parse import urlencode
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Header, Request, status
+from fastapi.responses import RedirectResponse
 from app.config import settings
 from app.schemas.translation import (
     TranslationRequest,
@@ -15,6 +18,7 @@ from app.schemas.auth import (
     LoginRequest,
     AuthResponse,
     UserProfile,
+    GoogleOAuthStatusResponse,
 )
 from app.schemas.execution import (
     ExecuteRequest,
@@ -23,8 +27,11 @@ from app.schemas.execution import (
 from app.services.auth_service import (
     register_user,
     authenticate_user,
+    authenticate_google_user,
     get_user_from_token,
     invalidate_session,
+    create_oauth_state,
+    verify_oauth_state,
 )
 from app.services.execution_service import execute_python_code
 from app.services.translation_service import TranslationService, get_translation_service
@@ -121,6 +128,183 @@ async def get_current_user_profile(token: Optional[str] = Depends(extract_bearer
             detail={"message": "Session expired or invalid. Please log in again.", "error_type": "SessionExpired"}
         )
     return UserProfile(**user)
+
+
+def _is_google_oauth_configured() -> bool:
+    return bool(
+        settings.GOOGLE_CLIENT_ID
+        and settings.GOOGLE_CLIENT_ID.strip()
+        and settings.GOOGLE_CLIENT_SECRET
+        and settings.GOOGLE_CLIENT_SECRET.strip()
+    )
+
+
+def _resolve_google_redirect_uri(request: Request) -> str:
+    if settings.GOOGLE_REDIRECT_URI and settings.GOOGLE_REDIRECT_URI.strip():
+        return settings.GOOGLE_REDIRECT_URI.strip()
+    forwarded_proto = request.headers.get("x-forwarded-proto")
+    forwarded_host = request.headers.get("x-forwarded-host")
+    if forwarded_host:
+        proto = (forwarded_proto or request.url.scheme or "https").split(",")[0].strip()
+        host = forwarded_host.split(",")[0].strip()
+        return f"{proto}://{host}/api/auth/google/callback"
+    return f"{str(request.base_url).rstrip('/')}/api/auth/google/callback"
+
+
+def _resolve_frontend_base(request: Request) -> str:
+    if settings.FRONTEND_URL and settings.FRONTEND_URL.strip():
+        return settings.FRONTEND_URL.strip().rstrip("/")
+    return ""
+
+
+def _sanitize_next_path(next_path: Optional[str]) -> str:
+    if not next_path or not isinstance(next_path, str):
+        return "/"
+    trimmed = next_path.strip()
+    if not trimmed.startswith("/") or trimmed.startswith("//") or "\\" in trimmed:
+        return "/"
+    return trimmed
+
+
+def _oauth_redirect(target_url: str) -> RedirectResponse:
+    response = RedirectResponse(url=target_url, status_code=status.HTTP_302_FOUND)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["Pragma"] = "no-cache"
+    return response
+
+
+@router.get(
+    "/auth/google/status",
+    response_model=GoogleOAuthStatusResponse,
+    status_code=status.HTTP_200_OK,
+    tags=["Authentication"],
+)
+async def get_google_oauth_status(request: Request) -> GoogleOAuthStatusResponse:
+    """Report whether Google OAuth 2.0 server credentials are configured."""
+    configured = _is_google_oauth_configured()
+    redirect_uri = _resolve_google_redirect_uri(request)
+    return GoogleOAuthStatusResponse(
+        configured=configured,
+        provider="google",
+        login_url="/api/auth/google/login",
+        redirect_uri=redirect_uri,
+        required_env_vars=["GOOGLE_CLIENT_ID", "GOOGLE_CLIENT_SECRET"],
+        message=(
+            "Google OAuth 2.0 is configured and ready."
+            if configured
+            else "Google sign-in is not yet configured on this server. Set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to enable it."
+        ),
+    )
+
+
+@router.get(
+    "/auth/google/login",
+    tags=["Authentication"],
+)
+async def google_oauth_login(request: Request, next: str = "/"):
+    """Initiate secure Google OAuth 2.0 Authorization Code flow with CSRF state protection."""
+    frontend_base = _resolve_frontend_base(request)
+    if not _is_google_oauth_configured():
+        return _oauth_redirect(f"{frontend_base}/login?auth_error=google_not_configured")
+
+    safe_next = _sanitize_next_path(next)
+    state = create_oauth_state(redirect_after=safe_next)
+    redirect_uri = _resolve_google_redirect_uri(request)
+    query = urlencode(
+        {
+            "client_id": settings.GOOGLE_CLIENT_ID.strip(),
+            "redirect_uri": redirect_uri,
+            "response_type": "code",
+            "scope": "openid email profile",
+            "state": state,
+            "access_type": "online",
+            "prompt": "select_account",
+        }
+    )
+    return _oauth_redirect(f"https://accounts.google.com/o/oauth2/v2/auth?{query}")
+
+
+@router.get(
+    "/auth/google/callback",
+    tags=["Authentication"],
+)
+async def google_oauth_callback(
+    request: Request,
+    code: Optional[str] = None,
+    state: Optional[str] = None,
+    error: Optional[str] = None,
+):
+    """Handle Google OAuth 2.0 callback, verify CSRF state & email, and establish MTCB session."""
+    frontend_base = _resolve_frontend_base(request)
+
+    if error:
+        err_code = "google_cancelled" if error == "access_denied" else "google_oauth_failed"
+        return _oauth_redirect(f"{frontend_base}/login?auth_error={err_code}")
+
+    if not _is_google_oauth_configured():
+        return _oauth_redirect(f"{frontend_base}/login?auth_error=google_not_configured")
+
+    state_payload = verify_oauth_state(state)
+    if not state_payload:
+        return _oauth_redirect(f"{frontend_base}/login?auth_error=invalid_oauth_state")
+
+    if not code:
+        return _oauth_redirect(f"{frontend_base}/login?auth_error=missing_auth_code")
+
+    redirect_uri = _resolve_google_redirect_uri(request)
+    try:
+        async with httpx.AsyncClient(timeout=15.0) as client:
+            token_resp = await client.post(
+                "https://oauth2.googleapis.com/token",
+                data={
+                    "code": code,
+                    "client_id": settings.GOOGLE_CLIENT_ID.strip(),
+                    "client_secret": settings.GOOGLE_CLIENT_SECRET.strip(),
+                    "redirect_uri": redirect_uri,
+                    "grant_type": "authorization_code",
+                },
+                headers={"Accept": "application/json"},
+            )
+            if token_resp.status_code != 200:
+                logger.warning("Google OAuth token exchange failed with status %s", token_resp.status_code)
+                return _oauth_redirect(f"{frontend_base}/login?auth_error=token_exchange_failed")
+
+            token_data = token_resp.json()
+            access_token = token_data.get("access_token")
+            if not access_token:
+                return _oauth_redirect(f"{frontend_base}/login?auth_error=token_exchange_failed")
+
+            userinfo_resp = await client.get(
+                "https://openidconnect.googleapis.com/v1/userinfo",
+                headers={"Authorization": f"Bearer {access_token}"},
+            )
+            if userinfo_resp.status_code != 200:
+                logger.warning("Google OAuth userinfo failed with status %s", userinfo_resp.status_code)
+                return _oauth_redirect(f"{frontend_base}/login?auth_error=userinfo_failed")
+
+            profile = userinfo_resp.json()
+    except httpx.HTTPError as exc:
+        logger.warning("Google OAuth network error: %s", type(exc).__name__)
+        return _oauth_redirect(f"{frontend_base}/login?auth_error=google_network_error")
+
+    email_verified = bool(profile.get("email_verified", False))
+    if not email_verified:
+        return _oauth_redirect(f"{frontend_base}/login?auth_error=unverified_google_email")
+
+    try:
+        auth_result = authenticate_google_user(
+            google_sub=str(profile.get("sub") or ""),
+            email=str(profile.get("email") or ""),
+            name=str(profile.get("name") or ""),
+            avatar_url=profile.get("picture"),
+            email_verified=email_verified,
+        )
+    except ValueError as exc:
+        logger.warning("Google OAuth profile rejected: %s", str(exc))
+        return _oauth_redirect(f"{frontend_base}/login?auth_error=google_profile_invalid")
+
+    safe_next = _sanitize_next_path(state_payload.get("next"))
+    return _oauth_redirect(f"{frontend_base}{safe_next}#auth_token={auth_result['token']}")
 
 
 @router.post(

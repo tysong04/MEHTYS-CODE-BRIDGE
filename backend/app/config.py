@@ -1,5 +1,6 @@
 import os
-from typing import List
+import secrets
+from typing import List, Optional
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -18,6 +19,13 @@ class Settings(BaseSettings):
 
     # Cloud AI (Google Gemini) settings
     GEMINI_TIMEOUT_SECONDS: float = 90.0
+
+    # Google OAuth 2.0 settings (kept strictly server-side; never hardcoded)
+    GOOGLE_CLIENT_ID: Optional[str] = None
+    GOOGLE_CLIENT_SECRET: Optional[str] = None
+    GOOGLE_REDIRECT_URI: Optional[str] = None
+    FRONTEND_URL: Optional[str] = None
+    OAUTH_STATE_SECRET: str = secrets.token_urlsafe(32)
 
     # Request validation limits
     MAX_CODE_SIZE_BYTES: int = 65536  # 64 KB

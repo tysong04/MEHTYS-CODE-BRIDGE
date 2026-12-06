@@ -1,11 +1,16 @@
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
-import { UserProfile, RegisterData, LoginData } from '../types/auth';
-import { register as apiRegister, login as apiLogin, logout as apiLogout, fetchCurrentProfile, getStoredToken } from '../services/auth';
+import { GoogleOAuthStatus, LoginData, RegisterData, UserProfile } from '../types/auth';
+import * as authService from '../services/auth';
 
 interface AuthContextType {
   user: UserProfile | null;
   isAuthenticated: boolean;
   isLoading: boolean;
+  oauthError: string | null;
+  googleStatus: GoogleOAuthStatus | null;
+  isGoogleStatusLoading: boolean;
+  clearOAuthError: () => void;
+  refreshGoogleStatus: () => Promise<void>;
   login: (data: LoginData) => Promise<void>;
   register: (data: RegisterData) => Promise<void>;
   logout: () => Promise<void>;
@@ -17,17 +22,13 @@ const AuthContext = createContext<AuthContextType | undefined>(undefined);
 export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [oauthError, setOauthError] = useState<string | null>(null);
+  const [googleStatus, setGoogleStatus] = useState<GoogleOAuthStatus | null>(null);
+  const [isGoogleStatusLoading, setIsGoogleStatusLoading] = useState<boolean>(true);
 
   const refreshProfile = useCallback(async () => {
-    const token = getStoredToken();
-    if (!token) {
-      setUser(null);
-      setIsLoading(false);
-      return;
-    }
-
     try {
-      const profile = await fetchCurrentProfile();
+      const profile = await authService.fetchCurrentProfile();
       setUser(profile);
     } catch {
       setUser(null);
@@ -36,38 +37,56 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   }, []);
 
+  const refreshGoogleStatus = useCallback(async () => {
+    setIsGoogleStatusLoading(true);
+    try {
+      const status = await authService.fetchGoogleOAuthStatus();
+      setGoogleStatus(status);
+    } catch {
+      setGoogleStatus({
+        configured: false,
+        provider: 'google',
+        login_url: '/api/auth/google/login',
+        redirect_uri: `${window.location.origin}/api/auth/google/callback`,
+        required_env_vars: ['GOOGLE_CLIENT_ID', 'GOOGLE_CLIENT_SECRET'],
+        message: 'Google OAuth configuration status could not be verified.',
+      });
+    } finally {
+      setIsGoogleStatusLoading(false);
+    }
+  }, []);
+
   useEffect(() => {
+    const { token, authError } = authService.extractAndClearOAuthRedirectParams();
+    if (token) {
+      authService.storeAuthToken(token);
+    }
+    if (authError) {
+      setOauthError(authError);
+    }
     refreshProfile();
-  }, [refreshProfile]);
+    refreshGoogleStatus();
+  }, [refreshProfile, refreshGoogleStatus]);
+
+  const clearOAuthError = useCallback(() => {
+    setOauthError(null);
+  }, []);
 
   const login = async (data: LoginData) => {
-    setIsLoading(true);
-    try {
-      const response = await apiLogin(data);
-      setUser(response.user);
-    } finally {
-      setIsLoading(false);
-    }
+    setOauthError(null);
+    const res = await authService.login(data);
+    setUser(res.user);
   };
 
   const register = async (data: RegisterData) => {
-    setIsLoading(true);
-    try {
-      const response = await apiRegister(data);
-      setUser(response.user);
-    } finally {
-      setIsLoading(false);
-    }
+    setOauthError(null);
+    const res = await authService.register(data);
+    setUser(res.user);
   };
 
   const logout = async () => {
-    setIsLoading(true);
-    try {
-      await apiLogout();
-      setUser(null);
-    } finally {
-      setIsLoading(false);
-    }
+    await authService.logout();
+    setUser(null);
   };
 
   return (
@@ -76,6 +95,11 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         user,
         isAuthenticated: !!user,
         isLoading,
+        oauthError,
+        googleStatus,
+        isGoogleStatusLoading,
+        clearOAuthError,
+        refreshGoogleStatus,
         login,
         register,
         logout,
@@ -87,10 +111,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   );
 };
 
-export const useAuth = (): AuthContextType => {
-  const context = useContext(AuthContext);
-  if (!context) {
+export function useAuth(): AuthContextType {
+  const ctx = useContext(AuthContext);
+  if (!ctx) {
     throw new Error('useAuth must be used within an AuthProvider');
   }
-  return context;
-};
+  return ctx;
+}
