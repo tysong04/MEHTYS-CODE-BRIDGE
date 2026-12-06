@@ -2624,7 +2624,7 @@ button.status-pill:hover .settings-cog-icon {
   max-width: 560px;
   max-height: 90vh;
   overflow-y: auto;
-  background: var(--bg-elevated);
+  background: var(--bg-surface-elevated);
   border: 1px solid var(--border-default);
   border-radius: var(--radius-md);
   box-shadow: 0 24px 56px rgba(0, 0, 0, 0.55);
@@ -2772,7 +2772,7 @@ button.status-pill:hover .settings-cog-icon {
   top: calc(100% + 0.45rem);
   right: 0;
   width: 248px;
-  background: var(--bg-elevated);
+  background: var(--bg-surface-elevated);
   border: 1px solid var(--border-default);
   border-radius: var(--radius-sm);
   box-shadow: 0 18px 40px rgba(0, 0, 0, 0.52);
@@ -2896,7 +2896,7 @@ button.status-pill:hover .settings-cog-icon {
 }
 
 .auth-surface-card {
-  background: var(--bg-elevated);
+  background: var(--bg-surface-elevated);
   border: 1px solid var(--border-default);
   border-radius: var(--radius-md);
   padding: 1.5rem;
@@ -3346,6 +3346,33 @@ button.status-pill:hover .settings-cog-icon {
 }
 
 @media (max-width: 520px) {
+  .workspace-container {
+    padding: 0.75rem 0.85rem 1.5rem;
+  }
+  .workspace-toolbar {
+    gap: 0.6rem;
+    padding: 0.6rem 0.65rem;
+  }
+  .toolbar-left,
+  .toolbar-center,
+  .toolbar-right,
+  .workspace-lang-control {
+    width: 100%;
+    min-width: 0;
+  }
+  .workspace-lang-control {
+    justify-content: space-between;
+    flex-wrap: wrap;
+  }
+  .toolbar-right {
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+  .editor-card-header {
+    flex-wrap: wrap;
+    gap: 0.45rem;
+    padding: 0.5rem 0.65rem;
+  }
   .auth-surface-card {
     padding: 1.1rem;
   }

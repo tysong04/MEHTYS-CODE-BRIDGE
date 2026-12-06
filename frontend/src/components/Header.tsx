@@ -75,7 +75,7 @@ export const Header: React.FC<HeaderProps> = ({
   };
 
   return (
-    <header className="app-header">
+    <header className="workspace-header">
       <button
         type="button"
         className="brand-lockup brand-lockup-btn"
