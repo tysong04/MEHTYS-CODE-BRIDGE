@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { Play, PlayCircle, Terminal, CheckCircle2, XCircle, Clock, Shield, AlertTriangle, ArrowRightLeft, Loader2 } from 'lucide-react';
 import { Language, ExecutionResult } from '../types/translation';
 import { executeJavaScript, executePython } from '../services/execution';
@@ -26,6 +26,14 @@ export const ExecutionConsole: React.FC<ExecutionConsoleProps> = ({
   const [isRunningOrig, setIsRunningOrig] = useState<boolean>(false);
   const [isRunningTrans, setIsRunningTrans] = useState<boolean>(false);
   const [lastRunTime, setLastRunTime] = useState<string | null>(null);
+
+  useEffect(() => {
+    setOrigResult(null);
+  }, [originalCode, sourceLang]);
+
+  useEffect(() => {
+    setTransResult(null);
+  }, [translatedCode, targetLang]);
 
   const runCodeSnippet = async (code: string, lang: Language): Promise<ExecutionResult> => {
     if (lang === 'javascript') {
@@ -169,9 +177,10 @@ export const ExecutionConsole: React.FC<ExecutionConsoleProps> = ({
       {/* Stdin Input Bar */}
       <div className="console-stdin-bar">
         <span className="stdin-label">Standard Input (stdin):</span>
-        <input
-          type="text"
+        <textarea
+          rows={1}
           className="stdin-input"
+          aria-label="Standard Input (stdin)"
           placeholder="Provide optional input (e.g. 5, or line-separated text) to pass to input() / readline()"
           value={stdinInput}
           onChange={(e) => setStdinInput(e.target.value)}
@@ -258,6 +267,9 @@ export const ExecutionConsole: React.FC<ExecutionConsoleProps> = ({
                 <span className="output-pane-title">Original ({sourceLang})</span>
                 {origResult && (
                   <span className="output-meta-tag">
+                    <span className={origResult.success ? 'status-ok' : 'status-err'}>
+                      {origResult.status}
+                    </span>
                     <Clock size={11} /> {origResult.execution_time_ms}ms
                   </span>
                 )}
@@ -265,7 +277,19 @@ export const ExecutionConsole: React.FC<ExecutionConsoleProps> = ({
               <pre className="terminal-screen">
                 <code>
                   {origResult ? (
-                    origResult.stdout || origResult.stderr || '[Process terminated with no output]'
+                    origResult.stdout || origResult.stderr ? (
+                      <>
+                        {origResult.stdout}
+                        {origResult.stderr && (
+                          <>
+                            {origResult.stdout ? '\n' : ''}
+                            <span className="terminal-stderr">{origResult.stderr}</span>
+                          </>
+                        )}
+                      </>
+                    ) : (
+                      '[Process terminated with no output]'
+                    )
                   ) : (
                     <span className="terminal-placeholder">Awaiting original execution. Click "Run Both &amp; Compare" above.</span>
                   )}
@@ -279,6 +303,9 @@ export const ExecutionConsole: React.FC<ExecutionConsoleProps> = ({
                 <span className="output-pane-title">Translated ({targetLang})</span>
                 {transResult && (
                   <span className="output-meta-tag">
+                    <span className={transResult.success ? 'status-ok' : 'status-err'}>
+                      {transResult.status}
+                    </span>
                     <Clock size={11} /> {transResult.execution_time_ms}ms
                   </span>
                 )}
@@ -286,7 +313,19 @@ export const ExecutionConsole: React.FC<ExecutionConsoleProps> = ({
               <pre className="terminal-screen">
                 <code>
                   {transResult ? (
-                    transResult.stdout || transResult.stderr || '[Process terminated with no output]'
+                    transResult.stdout || transResult.stderr ? (
+                      <>
+                        {transResult.stdout}
+                        {transResult.stderr && (
+                          <>
+                            {transResult.stdout ? '\n' : ''}
+                            <span className="terminal-stderr">{transResult.stderr}</span>
+                          </>
+                        )}
+                      </>
+                    ) : (
+                      '[Process terminated with no output]'
+                    )
                   ) : (
                     <span className="terminal-placeholder">Awaiting translated execution. Click "Run Both &amp; Compare" above.</span>
                   )}

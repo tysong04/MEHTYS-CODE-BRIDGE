@@ -70,24 +70,291 @@ function sanitizeErrorMessage(msg: string): string {
     .trim();
 }
 
+function maskStrings(line: string): { masked: string; tokens: string[] } {
+  const tokens: string[] = [];
+  const masked = line.replace(/("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)/g, (m) => {
+    const idx = tokens.length;
+    tokens.push(m);
+    return `__STR_TOKEN_${idx}__`;
+  });
+  return { masked, tokens };
+}
+
+function unmaskStrings(line: string, tokens: string[]): string {
+  let out = line;
+  tokens.forEach((s, idx) => {
+    out = out.replace(`__STR_TOKEN_${idx}__`, s);
+  });
+  return out;
+}
+
+function pythonToJsFaithful(code: string): string {
+  const lines = code.split(/\r?\n/);
+  const outLines: string[] = [];
+  const indentStack: number[] = [0];
+
+  for (const rawLine of lines) {
+    const stripped = rawLine.trim();
+    if (!stripped) {
+      outLines.push('');
+      continue;
+    }
+
+    const currentIndent = rawLine.length - rawLine.replace(/^ +/, '').length;
+
+    while (indentStack.length > 1 && currentIndent < indentStack[indentStack.length - 1]) {
+      indentStack.pop();
+      const closeIndent = indentStack.length > 1 ? indentStack[indentStack.length - 1] : 0;
+      outLines.push(`${' '.repeat(closeIndent)}}`);
+    }
+
+    const { masked: maskedRaw, tokens: rawTokens } = maskStrings(rawLine);
+    let commentPart = '';
+    let codePart = rawLine;
+
+    const hashIdx = maskedRaw.indexOf('#');
+    if (hashIdx !== -1) {
+      codePart = unmaskStrings(maskedRaw.slice(0, hashIdx), rawTokens);
+      const commentText = unmaskStrings(maskedRaw.slice(hashIdx), rawTokens);
+      commentPart = '//' + commentText.slice(1);
+    }
+
+    const codeStripped = codePart.trim();
+    const leadingSpace = ' '.repeat(currentIndent);
+
+    if (!codeStripped) {
+      outLines.push(leadingSpace + commentPart.trim());
+      continue;
+    }
+
+    const { masked: maskedLine, tokens: lineTokens } = maskStrings(codeStripped);
+
+    const mDef = maskedLine.match(/^def\s+([a-zA-Z_]\w*)\s*\((.*?)\)\s*:$/);
+    const mAsyncDef = maskedLine.match(/^async\s+def\s+([a-zA-Z_]\w*)\s*\((.*?)\)\s*:$/);
+    const mClass = maskedLine.match(/^class\s+([a-zA-Z_]\w*)(?:\((.*?)\))?\s*:$/);
+    const mIf = maskedLine.match(/^if\s+(.*?)\s*:$/);
+    const mElif = maskedLine.match(/^elif\s+(.*?)\s*:$/);
+    const mElse = maskedLine.match(/^else\s*:$/);
+    const mWhile = maskedLine.match(/^while\s+(.*?)\s*:$/);
+    const mForRange = maskedLine.match(/^for\s+([a-zA-Z_]\w*)\s+in\s+range\((.*?)\)\s*:$/);
+    const mForIter = maskedLine.match(/^for\s+([a-zA-Z_]\w*)\s+in\s+(.*?)\s*:$/);
+    const mTry = maskedLine.match(/^try\s*:$/);
+    const mExcept = maskedLine.match(/^except(?:\s+([a-zA-Z_]\w*)(?:\s+as\s+([a-zA-Z_]\w*))?)?\s*:$/);
+    const mFinally = maskedLine.match(/^finally\s*:$/);
+
+    const mapLogical = (s: string) =>
+      s
+        .replace(/\band\b/g, '&&')
+        .replace(/\bor\b/g, '||')
+        .replace(/\bnot\s+/g, '!')
+        .replace(/\bTrue\b/g, 'true')
+        .replace(/\bFalse\b/g, 'false')
+        .replace(/\bNone\b/g, 'null');
+
+    let isBlock = false;
+    let newLine = maskedLine;
+
+    if (mDef) {
+      newLine = `function ${mDef[1]}(${mDef[2]}) {`;
+      isBlock = true;
+    } else if (mAsyncDef) {
+      newLine = `async function ${mAsyncDef[1]}(${mAsyncDef[2]}) {`;
+      isBlock = true;
+    } else if (mClass) {
+      const ext = mClass[2] ? ` extends ${mClass[2]}` : '';
+      newLine = `class ${mClass[1]}${ext} {`;
+      isBlock = true;
+    } else if (mIf) {
+      newLine = `if (${mapLogical(mIf[1])}) {`;
+      isBlock = true;
+    } else if (mElif) {
+      newLine = `else if (${mapLogical(mElif[1])}) {`;
+      isBlock = true;
+    } else if (mElse) {
+      newLine = 'else {';
+      isBlock = true;
+    } else if (mWhile) {
+      newLine = `while (${mapLogical(mWhile[1])}) {`;
+      isBlock = true;
+    } else if (mForRange) {
+      const v = mForRange[1];
+      const parts = mForRange[2].split(',').map((p) => p.trim());
+      if (parts.length === 1) {
+        newLine = `for (let ${v} = 0; ${v} < ${parts[0]}; ${v}++) {`;
+      } else if (parts.length === 2) {
+        newLine = `for (let ${v} = ${parts[0]}; ${v} < ${parts[1]}; ${v}++) {`;
+      } else {
+        newLine = `for (let ${v} = ${parts[0]}; ${v} < ${parts[1]}; ${v} += ${parts[2]}) {`;
+      }
+      isBlock = true;
+    } else if (mForIter) {
+      newLine = `for (const ${mForIter[1]} of ${mForIter[2]}) {`;
+      isBlock = true;
+    } else if (mTry) {
+      newLine = 'try {';
+      isBlock = true;
+    } else if (mExcept) {
+      newLine = `catch (${mExcept[2] || 'e'}) {`;
+      isBlock = true;
+    } else if (mFinally) {
+      newLine = 'finally {';
+      isBlock = true;
+    } else {
+      newLine = newLine
+        .replace(/\bprint\((.*)\)/g, 'console.log($1)')
+        .replace(/\braise\s+(.*)/g, 'throw $1')
+        .replace(/\bself\./g, 'this.')
+        .replace(/([a-zA-Z0-9_]+)\s*\/\/\s*([a-zA-Z0-9_]+)/g, 'Math.floor($1 / $2)');
+      newLine = mapLogical(newLine);
+      if (!newLine.endsWith(';') && !newLine.endsWith('{') && !newLine.endsWith('}')) {
+        newLine += ';';
+      }
+    }
+
+    newLine = unmaskStrings(newLine, lineTokens);
+    outLines.push(commentPart ? `${leadingSpace}${newLine} ${commentPart}` : `${leadingSpace}${newLine}`);
+
+    if (isBlock) {
+      indentStack.push(currentIndent + 4);
+    }
+  }
+
+  while (indentStack.length > 1) {
+    indentStack.pop();
+    const closeIndent = indentStack.length > 1 ? indentStack[indentStack.length - 1] : 0;
+    outLines.push(`${' '.repeat(closeIndent)}}`);
+  }
+
+  return outLines.join('\n');
+}
+
+function jsToPythonFaithful(code: string): string {
+  const lines = code.split(/\r?\n/);
+  const outLines: string[] = [];
+  let currentIndent = 0;
+
+  for (const rawLine of lines) {
+    let stripped = rawLine.trim();
+    if (!stripped) {
+      outLines.push('');
+      continue;
+    }
+
+    if (stripped === '}' || stripped === '};') {
+      currentIndent = Math.max(0, currentIndent - 4);
+      continue;
+    }
+
+    if (stripped.startsWith('}')) {
+      currentIndent = Math.max(0, currentIndent - 4);
+      stripped = stripped.slice(1).trim();
+      if (!stripped) continue;
+    }
+
+    const { masked, tokens } = maskStrings(stripped);
+    let commentPart = '';
+    let codePart = masked;
+
+    const cIdx = masked.indexOf('//');
+    if (cIdx !== -1) {
+      codePart = masked.slice(0, cIdx).trim();
+      commentPart = '#' + masked.slice(cIdx).slice(2);
+    }
+
+    const leadingSpace = ' '.repeat(currentIndent);
+    if (!codePart) {
+      outLines.push(leadingSpace + unmaskStrings(commentPart, tokens));
+      continue;
+    }
+
+    if (codePart.endsWith(';')) {
+      codePart = codePart.slice(0, -1).trim();
+    }
+
+    let opensBlock = false;
+    if (codePart.endsWith('{')) {
+      opensBlock = true;
+      codePart = codePart.slice(0, -1).trim();
+    }
+
+    const mapLogical = (s: string) =>
+      s
+        .replace(/&&/g, 'and')
+        .replace(/\|\|/g, 'or')
+        .replace(/!(?!=)/g, 'not ')
+        .replace(/\btrue\b/g, 'True')
+        .replace(/\bfalse\b/g, 'False')
+        .replace(/\bnull\b/g, 'None')
+        .replace(/\bundefined\b/g, 'None');
+
+    const mFunc = codePart.match(/^(?:async\s+)?function\s+([a-zA-Z_]\w*)\s*\((.*?)\)$/);
+    const mClass = codePart.match(/^class\s+([a-zA-Z_]\w*)(?:\s+extends\s+([a-zA-Z_]\w*))?$/);
+    const mIf = codePart.match(/^if\s*\((.*?)\)$/);
+    const mElif = codePart.match(/^(?:else\s+if|elif)\s*\((.*?)\)$/);
+    const mElse = codePart.match(/^else$/);
+    const mWhile = codePart.match(/^while\s*\((.*?)\)$/);
+    const mForOf = codePart.match(/^for\s*\((?:const|let|var)\s+([a-zA-Z_]\w*)\s+of\s+(.*?)\)$/);
+    const mForC = codePart.match(/^for\s*\(let\s+([a-zA-Z_]\w*)\s*=\s*(.*?);\s*\1\s*<\s*(.*?);\s*\1(?:\+\+|\s*\+=\s*1)\)$/);
+    const mTry = codePart.match(/^try$/);
+    const mCatch = codePart.match(/^catch\s*(?:\(([a-zA-Z_]\w*)\))?$/);
+    const mFinally = codePart.match(/^finally$/);
+
+    let newLine = codePart;
+    if (mFunc) {
+      const isAsync = codePart.startsWith('async ') ? 'async ' : '';
+      newLine = `${isAsync}def ${mFunc[1]}(${mFunc[2]}):`;
+    } else if (mClass) {
+      const inh = mClass[2] ? `(${mClass[2]})` : '';
+      newLine = `class ${mClass[1]}${inh}:`;
+    } else if (mIf) {
+      newLine = `if ${mapLogical(mIf[1])}:`;
+    } else if (mElif) {
+      newLine = `elif ${mapLogical(mElif[1])}:`;
+    } else if (mElse) {
+      newLine = 'else:';
+    } else if (mWhile) {
+      newLine = `while ${mapLogical(mWhile[1])}:`;
+    } else if (mForOf) {
+      newLine = `for ${mForOf[1]} in ${mForOf[2]}:`;
+    } else if (mForC) {
+      newLine = mForC[2] === '0' ? `for ${mForC[1]} in range(${mForC[3]}):` : `for ${mForC[1]} in range(${mForC[2]}, ${mForC[3]}):`;
+    } else if (mTry) {
+      newLine = 'try:';
+    } else if (mCatch) {
+      newLine = `except Exception as ${mCatch[1] || 'e'}:`;
+    } else if (mFinally) {
+      newLine = 'finally:';
+    } else {
+      newLine = newLine
+        .replace(/^(?:let|const|var)\s+([a-zA-Z_]\w*)\s*=/, '$1 =')
+        .replace(/\bconsole\.log\((.*)\)/g, 'print($1)')
+        .replace(/\bthrow\s+(.*)/g, 'raise $1')
+        .replace(/\bthis\./g, 'self.')
+        .replace(/Math\.floor\((.*?)\s*\/\s*(.*?)\)/g, '$1 // $2');
+      newLine = mapLogical(newLine);
+    }
+
+    newLine = unmaskStrings(newLine, tokens);
+    if (commentPart) {
+      const cText = unmaskStrings(commentPart, tokens);
+      outLines.push(newLine ? `${leadingSpace}${newLine}  ${cText}` : `${leadingSpace}${cText}`);
+    } else {
+      outLines.push(`${leadingSpace}${newLine}`);
+    }
+
+    if (opensBlock) {
+      currentIndent += 4;
+    }
+  }
+
+  return outLines.join('\n');
+}
+
 function mockTranslate(src: string, tgt: string, code: string): string {
   if (src === 'python' && tgt === 'javascript') {
-    return code
-      .replace(/def\s+([a-zA-Z0-9_]+)\(([^)]*)\):/g, 'function $1($2) {')
-      .replace(/print\(([^)]*)\)/g, 'console.log($1)')
-      .replace(/\bNone\b/g, 'null')
-      .replace(/\bTrue\b/g, 'true')
-      .replace(/\bFalse\b/g, 'false')
-      .replace(/#\s*(.*)$/gm, '// $1') + '\n}';
+    return pythonToJsFaithful(code);
   } else if (src === 'javascript' && tgt === 'python') {
-    return code
-      .replace(/function\s+([a-zA-Z0-9_]+)\(([^)]*)\)\s*\{/g, 'def $1($2):')
-      .replace(/console\.log\(([^)]*)\);?/g, 'print($1)')
-      .replace(/\bnull\b/g, 'None')
-      .replace(/\btrue\b/g, 'True')
-      .replace(/\bfalse\b/g, 'False')
-      .replace(/\/\/\s*(.*)$/gm, '# $1')
-      .replace(/;\s*$/gm, '');
+    return jsToPythonFaithful(code);
   }
   return code;
 }
@@ -374,6 +641,77 @@ export default {
         return new Response(
           JSON.stringify({ detail: { message: 'Invalid token', error_type: 'Unauthorized' } }),
           { status: 401, headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } }
+        );
+      }
+    }
+
+    // Direct /api/execute (Cloudflare edge sandbox delegation + validation)
+    if (url.pathname === '/api/execute' && request.method === 'POST') {
+      try {
+        const body = (await request.json()) as any;
+        const lang = String(body?.language || '').toLowerCase().trim();
+        const code = typeof body?.code === 'string' ? body.code : '';
+        const stdin = typeof body?.stdin === 'string' ? body.stdin : '';
+
+        if (!code) {
+          return new Response(
+            JSON.stringify({
+              detail: {
+                message: 'Code snippet is required for execution.',
+                error_type: 'ValidationError',
+              },
+            }),
+            { status: 422, headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } }
+          );
+        }
+
+        if (code.length > 32768 || stdin.length > 8192) {
+          return new Response(
+            JSON.stringify({
+              detail: {
+                message: 'Code or stdin exceeds maximum allowed sandbox size limit.',
+                error_type: 'SecurityRejection',
+              },
+            }),
+            { status: 422, headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } }
+          );
+        }
+
+        if (lang === 'python') {
+          return new Response(
+            JSON.stringify({
+              success: false,
+              stdout: '',
+              stderr: 'Cloud worker delegates Python execution to the browser WebAssembly sandbox.',
+              exit_code: -1,
+              execution_time_ms: 0,
+              timed_out: false,
+              status: 'SandboxFallback',
+              execution_mode: 'browser_sandbox',
+              disclaimer: 'Client-side isolated Pyodide WebAssembly Worker (no network, no DOM, 3s timeout)',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } }
+          );
+        }
+
+        return new Response(
+          JSON.stringify({
+            detail: {
+              message: 'Server-side execution is only configured for Python. JavaScript runs safely in the browser Web Worker.',
+              error_type: 'UnsupportedExecutionLanguage',
+            },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } }
+        );
+      } catch (err: any) {
+        return new Response(
+          JSON.stringify({
+            detail: {
+              message: `Invalid execution request: ${err?.message || 'Malformed JSON'}`,
+              error_type: 'BadRequest',
+            },
+          }),
+          { status: 400, headers: { 'Content-Type': 'application/json', 'Access-Control-Allow-Origin': '*' } }
         );
       }
     }

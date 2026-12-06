@@ -2322,6 +2322,10 @@ button.status-pill:hover .settings-cog-icon {
   color: var(--text-primary);
   font-family: var(--font-mono);
   font-size: 0.76rem;
+  line-height: 1.4;
+  min-height: 1.25rem;
+  max-height: 4.5rem;
+  resize: vertical;
   outline: none;
 }
 
@@ -2458,10 +2462,20 @@ button.status-pill:hover .settings-cog-icon {
 .output-meta-tag {
   display: inline-flex;
   align-items: center;
-  gap: 0.3rem;
+  gap: 0.35rem;
   font-size: 0.68rem;
   font-family: var(--font-mono);
   color: var(--text-muted);
+}
+
+.output-meta-tag .status-ok {
+  color: #10b981;
+  font-weight: 600;
+}
+
+.output-meta-tag .status-err {
+  color: #f87171;
+  font-weight: 600;
 }
 
 .terminal-screen {

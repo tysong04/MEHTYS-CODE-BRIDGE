@@ -26,36 +26,41 @@ def execute_python_code(code: str, stdin_data: str = "") -> Dict[str, Any]:
     - Hard timeout (default 3.0s)
     - Output length truncation to avoid DOS
     """
-    if len(code) > MAX_CODE_LENGTH:
+    if len(code.encode("utf-8")) > MAX_CODE_LENGTH:
         return {
             "success": False,
             "stdout": "",
             "stderr": f"Code length exceeds security limit ({MAX_CODE_LENGTH} bytes).",
+            "exit_code": -1,
             "execution_time_ms": 0,
             "timed_out": False,
             "status": "SecurityRejection"
         }
 
-    if len(stdin_data) > MAX_INPUT_LENGTH:
+    if len(stdin_data.encode("utf-8")) > MAX_INPUT_LENGTH:
         return {
             "success": False,
             "stdout": "",
             "stderr": f"Input length exceeds security limit ({MAX_INPUT_LENGTH} bytes).",
+            "exit_code": -1,
             "execution_time_ms": 0,
             "timed_out": False,
             "status": "SecurityRejection"
         }
 
-    # Sterile minimal environment - zero secrets, zero API keys
-    safe_env = {
-        "PYTHONIOENCODING": "utf-8",
-        "SYSTEMROOT": os.environ.get("SYSTEMROOT", "C:\\Windows"),
-        "PATH": os.environ.get("PATH", ""),
-    }
-
     start_time = time.perf_counter()
 
     with tempfile.TemporaryDirectory() as temp_dir:
+        # Sterile minimal environment - zero secrets, zero API keys
+        safe_env = {
+            "PYTHONIOENCODING": "utf-8",
+            "PATH": os.environ.get("PATH", ""),
+            "TMP": temp_dir,
+            "TEMP": temp_dir,
+        }
+        if "SYSTEMROOT" in os.environ:
+            safe_env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+
         script_path = os.path.join(temp_dir, "snippet.py")
         with open(script_path, "w", encoding="utf-8") as f:
             f.write(code)
