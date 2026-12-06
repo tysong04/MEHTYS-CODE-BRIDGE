@@ -13,7 +13,7 @@ from app.services.translators.base import (
     ProviderUnavailableError,
     TranslationExecutionError,
 )
-from app.services.translators.policy import build_translation_prompt
+from app.services.translators.policy import build_translation_prompt, parse_ai_translation_response
 
 logger = logging.getLogger("mtcb.translators.ollama")
 
@@ -190,6 +190,8 @@ class OllamaTranslationProvider(BaseTranslationProvider):
             source_lang,
             target_lang
         )
+        if not translated_code.strip():
+            raise TranslationExecutionError("Ollama returned an empty translated_code block.")
 
         # Standard safety warning appended to all outputs
         warnings.append("AI translations may contain subtle semantic differences. Review before running.")
@@ -223,26 +225,4 @@ class OllamaTranslationProvider(BaseTranslationProvider):
         source_lang: Language,
         target_lang: Language
     ) -> tuple[str, str, List[str]]:
-        try:
-            parsed = json.loads(text.strip())
-            if isinstance(parsed, dict) and "translated_code" in parsed:
-                translated_code = str(parsed.get("translated_code", ""))
-                explanation = str(parsed.get("explanation", "Translation completed."))
-                warnings = parsed.get("warnings", [])
-                if not isinstance(warnings, list):
-                    warnings = [str(warnings)] if warnings else []
-                return translated_code, explanation, [str(w) for w in warnings]
-        except json.JSONDecodeError:
-            pass
-
-        # Fallback if model output was not valid JSON: extract code fences
-        logger.info("JSON parsing failed on model response; falling back to pattern extraction.")
-        fence_match = re.search(r"```(?:[a-zA-Z0-9_\-\+]+)?\s*([\s\S]*?)```", text)
-        if fence_match:
-            translated_code = fence_match.group(1).strip()
-            # Everything outside the fence can be explanation
-            explanation = re.sub(r"```[\s\S]*?```", "", text).strip() or f"Translated from {source_lang.value} to {target_lang.value}."
-            return translated_code, explanation, ["Output parsed using code fence fallback."]
-
-        # If completely raw
-        return text.strip(), f"Translated from {source_lang.value} to {target_lang.value}.", ["Raw model response parsed."]
+        return parse_ai_translation_response(text, source_lang, target_lang)

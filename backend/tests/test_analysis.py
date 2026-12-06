@@ -44,3 +44,24 @@ const x = 42;
     metrics = analysis["metrics"]
     # 2 functions in source vs 0 in target
     assert metrics["structural_preservation"]["score"] < 50
+
+
+def test_comments_with_keywords_do_not_inflate_structural_counts():
+    py_code = "# def fake_func(): if for while return\nx = 1\n"
+    js_code = "// function fake() { if (a) return; }\nlet x = 1;\n"
+    analysis = analyze_translation(py_code, js_code, "python", "javascript")
+    assert analysis["breakdown"]["source_structure"]["functions"] == 0
+    assert analysis["breakdown"]["source_structure"]["returns"] == 0
+    assert analysis["breakdown"]["target_structure"]["functions"] == 0
+    assert analysis["breakdown"]["comments_source_count"] == 1
+    assert analysis["breakdown"]["comments_target_count"] == 1
+
+
+def test_invalid_target_syntax_caps_semantic_score_and_reports_error():
+    js_code = "function add(a, b) { return a + b; }"
+    broken_py = "def add(a, b):\nreturn a + b"  # IndentationError!
+    analysis = analyze_translation(js_code, broken_py, "javascript", "python")
+    assert analysis["breakdown"]["syntax_valid"] is False
+    assert analysis["breakdown"]["syntax_error"] is not None
+    assert analysis["metrics"]["semantic_fidelity"]["score"] <= 35
+    assert "Syntax Issue" in analysis["metrics"]["semantic_fidelity"]["label"]

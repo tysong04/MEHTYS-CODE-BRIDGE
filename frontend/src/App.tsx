@@ -94,6 +94,21 @@ const MainWorkspace: React.FC = () => {
     if (error) setError(null);
     if (translatedCode) {
       setIsStale(true);
+      setAnalysis((prev) => {
+        if (!prev || !prev.metrics?.behavioral_verification?.verified) return prev;
+        return {
+          ...prev,
+          metrics: {
+            ...prev.metrics,
+            behavioral_verification: {
+              ...prev.metrics.behavioral_verification,
+              score: null,
+              label: 'Not verified',
+              verified: false,
+            },
+          },
+        };
+      });
     }
   };
 

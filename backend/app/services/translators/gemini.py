@@ -19,7 +19,7 @@ from app.services.translators.base import (
     ProviderUnavailableError,
     TranslationExecutionError,
 )
-from app.services.translators.policy import build_translation_prompt
+from app.services.translators.policy import build_translation_prompt, parse_ai_translation_response
 
 logger = logging.getLogger("mtcb.translators.gemini")
 
@@ -283,6 +283,7 @@ class GeminiTranslationProvider(BaseTranslationProvider):
         ]
 
         part_text = ""
+        finish_reason = ""
         start_time = time.perf_counter()
         MAX_RETRIES = 2  # Up to 3 attempts total (initial + 2 retries)
 
@@ -354,7 +355,9 @@ class GeminiTranslationProvider(BaseTranslationProvider):
                             )
 
                         # Filter out internal reasoning parts (thought: True) to retrieve the actual output
-                        parts = candidates[0].get("content", {}).get("parts", [])
+                        candidate = candidates[0]
+                        finish_reason = str(candidate.get("finishReason", "") or "")
+                        parts = candidate.get("content", {}).get("parts", [])
                         output_parts = [p.get("text", "") for p in parts if not p.get("thought", False) and p.get("text")]
                         part_text = "\n".join(output_parts).strip()
                         if not part_text and parts:
@@ -403,6 +406,10 @@ class GeminiTranslationProvider(BaseTranslationProvider):
         logger.info("Gemini translation completed for model '%s' in %.2fms", clean_model, elapsed_ms)
 
         translated_code, explanation, warnings = self._parse_response(part_text, source_lang, target_lang)
+        if not translated_code.strip():
+            raise TranslationExecutionError("Gemini returned an empty translated_code block.")
+        if finish_reason == "MAX_TOKENS":
+            warnings.append("Warning: Gemini output reached token limit (MAX_TOKENS) and may be incomplete.")
         warnings.append("AI translations may contain subtle behavioral differences. Review before running.")
 
         return TranslationResult(
@@ -540,23 +547,4 @@ class GeminiTranslationProvider(BaseTranslationProvider):
         source_lang: Language,
         target_lang: Language
     ) -> tuple[str, str, List[str]]:
-        try:
-            parsed = json.loads(text.strip())
-            if isinstance(parsed, dict) and "translated_code" in parsed:
-                translated_code = str(parsed.get("translated_code", ""))
-                explanation = str(parsed.get("explanation", "Translation completed."))
-                warnings = parsed.get("warnings", [])
-                if not isinstance(warnings, list):
-                    warnings = [str(warnings)] if warnings else []
-                return translated_code, explanation, [str(w) for w in warnings]
-        except json.JSONDecodeError:
-            pass
-
-        # Fallback if model output contained markdown code fences
-        fence_match = re.search(r"```(?:[a-zA-Z0-9_\-\+]+)?\s*([\s\S]*?)```", text)
-        if fence_match:
-            translated_code = fence_match.group(1).strip()
-            explanation = re.sub(r"```[\s\S]*?```", "", text).strip() or f"Translated from {source_lang.value} to {target_lang.value}."
-            return translated_code, explanation, ["Parsed code from markdown output."]
-
-        return text.strip(), f"Translated from {source_lang.value} to {target_lang.value}.", ["Raw model response parsed."]
+        return parse_ai_translation_response(text, source_lang, target_lang)
